@@ -50,6 +50,7 @@ STUDY_DB = "sqlite:///" + os.path.join("models", "optuna.db")  # lets --tune res
 
 NUM_JOINTS = len(HAND_POSE["keypoints"])
 EPOCHS = 15
+PATIENCE = 3  # stop after this many epochs without a val_kp_err improvement
 BATCH_SIZE = 64
 SAVE_PATH = os.path.join("models", "hand_keypoints_cnn.pt")
 PARAMS_SAVE_PATH = os.path.join("models", "hand_keypoints_cnn.json")  # hyperparameters of that model
@@ -261,8 +262,12 @@ def make_loaders(root, params, train_n=None, val_n=None, seed=SEED):
     return train_loader, val_loader
 
 
-def fit(params, root, epochs, train_n=None, val_n=None, trial=None, save_path=None):
-    """Train with `params`; returns the best val_kp_err. Prunes the Optuna `trial` if given."""
+def fit(params, root, epochs, train_n=None, val_n=None, trial=None, save_path=None, patience=None):
+    """Train with `params`; returns the best val_kp_err.
+
+    Prunes the Optuna `trial` if given. Stops early after `patience` epochs without improvement
+    if `patience` is set (used for full training only, not for tuning trials).
+    """
     print(f"params: {params}")
     random.seed(SEED)
     torch.manual_seed(SEED)  # initial weights
@@ -273,6 +278,7 @@ def fit(params, root, epochs, train_n=None, val_n=None, trial=None, save_path=No
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
     best_err = float("inf")
+    epochs_without_improvement = 0
     for epoch in range(1, epochs + 1):
         train_loss, _ = run_epoch(model, train_loader, optimizer)
         val_loss, val_err = run_epoch(model, val_loader)
@@ -281,16 +287,23 @@ def fit(params, root, epochs, train_n=None, val_n=None, trial=None, save_path=No
               f"val_kp_err {val_err:.4f}", flush=True)
         if val_err < best_err:
             best_err = val_err
+            epochs_without_improvement = 0
             if save_path:
                 # Save CPU tensors so the checkpoint also loads on machines without GPU.
                 cpu_state = {k: v.cpu() for k, v in model.state_dict().items()}
                 torch.save(cpu_state, save_path)
+        else:
+            epochs_without_improvement += 1
 
         if trial is not None:
             import optuna
             trial.report(val_err, epoch - 1)  # pruners expect steps starting at 0
             if trial.should_prune():
                 raise optuna.TrialPruned()
+
+        if patience and epochs_without_improvement >= patience:
+            print(f"early stop: no val_kp_err improvement for {patience} epochs")
+            break
     return best_err
 
 
@@ -354,7 +367,7 @@ def main():
     if args.params:
         with open(args.params) as f:
             params.update(json.load(f))
-    best = fit(params, root, EPOCHS, save_path=SAVE_PATH)
+    best = fit(params, root, EPOCHS, save_path=SAVE_PATH, patience=PATIENCE)
     with open(PARAMS_SAVE_PATH, "w") as f:
         json.dump(params, f, indent=2)  # img_size / heat_size / pad are needed at inference
     print(f"best val_kp_err {best:.4f}; saved to {SAVE_PATH} (hyperparameters in {PARAMS_SAVE_PATH})")
