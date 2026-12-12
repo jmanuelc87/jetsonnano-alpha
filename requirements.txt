@@ -1,0 +1,8 @@
+torch>=2.8.0
+torchvision>=0.23.0
+pillow>=11.3.0
+huggingface_hub>=1.8.0
+onnx>=1.16
+opencv-python>=4.10
+streamlit>=1.50
+optuna>=3.6
