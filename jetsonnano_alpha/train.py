@@ -197,8 +197,17 @@ class KeypointCNN(nn.Module):
         return self.head(f)  # (B, NUM_JOINTS, heat_size, heat_size)
 
 
+PEAK_WEIGHT = 10.0  # extra weight on pixels near a joint, so zero-output maps are penalised
+
+
 def masked_heatmap_mse(pred, target, mask):
-    sq = (pred - target) ** 2 * mask[:, :, None, None]
+    """MSE over labelled joints, with pixels near each peak weighted by (1 + PEAK_WEIGHT * target).
+
+    Background pixels dominate heatmaps, so plain MSE can be lowered by predicting near-zero
+    everywhere. Weighting by the target makes the peak region count much more.
+    """
+    weight = 1.0 + PEAK_WEIGHT * target
+    sq = weight * (pred - target) ** 2 * mask[:, :, None, None]
     return sq.sum() / (mask.sum() * pred.shape[-2] * pred.shape[-1]).clamp(min=1.0)
 
 
