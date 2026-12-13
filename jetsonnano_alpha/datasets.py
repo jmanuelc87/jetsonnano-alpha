@@ -11,8 +11,11 @@ and the joints. concatenate_datasets() joins several of them into one, like the
 Hugging Face `datasets.concatenate_datasets`.
 """
 
+import http.client
 import json
 import os
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -156,6 +159,41 @@ def concatenate_datasets(datasets):
     return datasets[0] if len(datasets) == 1 else ConcatDataset(list(datasets))
 
 
+def download_resumable(url, dest, retries=10, chunk=1 << 20):
+    """Download `url` to `dest`, resuming from a partial file after dropped connections.
+
+    urlretrieve restarts from zero on every failure; for a multi-GB file that often never
+    finishes. Here each attempt asks the server for the bytes it is missing (HTTP Range),
+    and the file is only accepted once its size matches the server's Content-Length.
+    """
+    for attempt in range(1, retries + 1):
+        have = os.path.getsize(dest) if os.path.exists(dest) else 0
+        req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if have and r.status == 206:
+                    total = have + int(r.headers["Content-Length"])
+                    mode = "ab"
+                else:
+                    # Fresh download, or the server ignored Range and sent the whole file.
+                    total = int(r.headers["Content-Length"])
+                    have, mode = 0, "wb"
+                print(f"  {have / 1e6:.0f} of {total / 1e6:.0f} MB", flush=True)
+                with open(dest, mode) as f:
+                    while True:
+                        data = r.read(chunk)
+                        if not data:
+                            break
+                        f.write(data)
+            if os.path.getsize(dest) == total:
+                return
+            print(f"  connection ended early (attempt {attempt}/{retries}); resuming")
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            print(f"  download interrupted (attempt {attempt}/{retries}): {e}; resuming")
+        time.sleep(min(30, 2 ** attempt))
+    raise RuntimeError(f"could not download {url} after {retries} attempts")
+
+
 def download_freihand(root, url=FREIHAND_URL):
     """Download the FreiHAND zip into `root`, unpack it there, and return the dataset folder
     (the one that holds training/ or evaluation/). Skips the download if it is already unpacked.
@@ -166,9 +204,8 @@ def download_freihand(root, url=FREIHAND_URL):
         zip_path = os.path.join(root, os.path.basename(url))
         if not os.path.exists(zip_path):
             print(f"downloading {url}")
-            tmp = zip_path + ".part"
-            urllib.request.urlretrieve(url, tmp)
-            os.replace(tmp, zip_path)
+            download_resumable(url, zip_path + ".part")
+            os.replace(zip_path + ".part", zip_path)
         print(f"unpacking {zip_path}")
         with zipfile.ZipFile(zip_path) as z:
             z.extractall(root)
