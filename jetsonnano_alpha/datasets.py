@@ -194,13 +194,20 @@ def download_resumable(url, dest, retries=10, chunk=1 << 20):
     raise RuntimeError(f"could not download {url} after {retries} attempts")
 
 
-def download_freihand(root, url=FREIHAND_URL):
+def download_freihand(root, url=FREIHAND_URL, sentinel=None):
     """Download the FreiHAND zip into `root`, unpack it there, and return the dataset folder
-    (the one that holds training/ or evaluation/). Skips the download if it is already unpacked.
+    (the one that holds training/ or evaluation/).
+
+    Nothing is downloaded again when the zip was already unpacked: a `.<zip>.done` marker is
+    left after a successful unpack, and `sentinel` (a file the zip always contains, such as
+    training_xyz.json) also counts, so folders unpacked by hand are reused.
     """
     os.makedirs(root, exist_ok=True)
     marker = os.path.join(root, "." + os.path.basename(url) + ".done")
-    if not os.path.exists(marker):
+    already = os.path.exists(marker) or (sentinel is not None and os.path.exists(os.path.join(root, sentinel)))
+    if already:
+        print(f"{os.path.basename(url)} already unpacked in {root}; skipping download")
+    else:
         zip_path = os.path.join(root, os.path.basename(url))
         if not os.path.exists(zip_path):
             print(f"downloading {url}")

@@ -27,8 +27,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
-from jetsonnano_alpha.datasets import (FREIHAND_URL, FreiHandDataset, HFHandDataset,
-                                       concatenate_datasets, download_freihand)
+from jetsonnano_alpha.datasets import (FREIHAND_EVAL_URL, FREIHAND_URL, FreiHandDataset,
+                                       HFHandDataset, concatenate_datasets, download_freihand)
 
 # Keypoint definition shared with infer_trt.py. Joint order matches the dataset
 # (index 0 = wrist, which is the "palm" here). Skeleton indices are 1-based.
@@ -321,7 +321,9 @@ def main():
                         "Give both to join them: --dataset hf freihand")
     p.add_argument("--freihand-root", default=os.path.join("data", "freihand"),
                    help="where FreiHAND is unpacked, or downloaded to if missing")
-    p.add_argument("--freihand-url", default=FREIHAND_URL, help="FreiHAND zip to download")
+    p.add_argument("--freihand-url", default=FREIHAND_URL, help="FreiHAND training zip to download")
+    p.add_argument("--freihand-eval-url", default=FREIHAND_EVAL_URL,
+                   help="FreiHAND evaluation zip to download (used as the validation split)")
     args = p.parse_args()
 
     print(f"Device: {DEVICE}")
@@ -331,7 +333,10 @@ def main():
         json.dump(HAND_POSE, f, indent=2)  # read by infer_trt.py
     roots = {}
     if "freihand" in args.dataset:
-        roots["freihand"] = download_freihand(args.freihand_root, args.freihand_url)
+        # Both zips go into the same folder: training/ from one, evaluation/ from the other.
+        for url, sentinel in ((args.freihand_url, "training_xyz.json"),
+                              (args.freihand_eval_url, "evaluation_xyz.json")):
+            roots["freihand"] = download_freihand(args.freihand_root, url, sentinel)
     if "hf" in args.dataset:
         from huggingface_hub import snapshot_download  # only needed to download the dataset
 
