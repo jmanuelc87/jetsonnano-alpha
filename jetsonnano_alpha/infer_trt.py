@@ -1,29 +1,36 @@
-"""Streamlit app: run the hand-keypoint heatmap TensorRT engine on a webcam (run on the Jetson).
+"""Streamlit app: run the hand-keypoint heatmap model (models/hand_keypoints_cnn.pt) on a webcam.
 
     streamlit run jetsonnano_alpha/infer_trt.py
 
-Expects the engine built from the heatmap model in train.py (export_trt.py):
-input `image` (1, 3, img_size, img_size) in [0, 1], output `keypoints` (1, 21, heat_size, heat_size),
-one heatmap per joint. The hyperparameters (img_size, heat_size, pad) come from
+Expects the checkpoint written by train.py: input (1, 3, img_size, img_size) in [0, 1],
+output (1, 21, heat_size, heat_size), one heatmap per joint. The hyperparameters (img_size, heat_size, pad) come from
 models/hand_keypoints_cnn.json, which train.py writes next to the checkpoint. Joint names and
-skeleton come from preprocess/hand_pose.json. The engine lives in models/.
+skeleton come from preprocess/hand_pose.json. The checkpoint lives in models/.
 
 The model has no hand detector. The first frame is cropped to the whole image; after that,
 each frame is cropped to the box around the joints seen in the previous frame.
 
-Needs `tensorrt` and `pycuda` (JetPack), plus streamlit, OpenCV and numpy. No PyTorch required.
+Needs PyTorch, streamlit, OpenCV and numpy. Run with `python3 -m streamlit run ...` from the
+project root so that `jetsonnano_alpha` can be imported.
 """
 
 import json
+import os
+import sys
 import time
 
 import cv2
 import numpy as np
 import streamlit as st
 
+# Streamlit runs this file as a script, so the project root is not on sys.path by default.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+NUM_HEAT_JOINTS = 21  # one heatmap per joint in hand_pose.json
+
 
 def load_config(path):
-    """Read the training hyperparameters that the engine was built with."""
+    """Read the training hyperparameters that the checkpoint was trained with."""
     with open(path) as f:
         cfg = json.load(f)
     missing = [k for k in ("img_size", "heat_size", "pad") if k not in cfg]
@@ -32,85 +39,93 @@ def load_config(path):
     return cfg
 
 
-class TRTModel:
-    """TensorRT engine wrapper. Use as a context manager.
+def fix_conv_transpose_converter():
+    """Replace torch2trt's conv_transpose2d converter, which uses the wrong channel count.
 
-    Streamlit runs each script rerun in its own thread, and a CUDA context is bound to
-    the thread that made it. So the model is created and closed within one run (with
-    its own context) rather than cached across reruns.
+    The built-in converter sets out_channels = weight.shape[0]. For a transposed convolution
+    the weight is (in_channels, out_channels / groups, kH, kW), so that is the *input* channel
+    count. TensorRT then rejects the layer ("kernel weights has count ... but ... was
+    expected") and the conversion fails further down. This version uses weight.shape[1].
+    """
+    import tensorrt as trt
+    from torch2trt.torch2trt import add_missing_trt_tensors, get_arg, tensorrt_converter
+
+    def pair(v):
+        return tuple(v) if isinstance(v, (tuple, list)) else (v, v)
+
+    @tensorrt_converter("torch.nn.functional.conv_transpose2d")
+    def convert_conv_transpose2d(ctx):
+        # F.conv_transpose2d(input, weight, bias, stride, padding, output_padding, groups, dilation)
+        inp = get_arg(ctx, "input", 0, None)
+        weight = get_arg(ctx, "weight", 1, None)
+        bias = get_arg(ctx, "bias", 2, None)
+        stride = pair(get_arg(ctx, "stride", 3, 1))
+        padding = pair(get_arg(ctx, "padding", 4, 0))
+        groups = get_arg(ctx, "groups", 6, 1)
+        input_trt = add_missing_trt_tensors(ctx.network, [inp])[0]
+
+        layer = ctx.network.add_deconvolution_nd(
+            input=input_trt,
+            num_output_maps=int(weight.shape[1]) * groups,
+            kernel_shape=tuple(weight.shape[2:]),
+            kernel=weight.detach().cpu().numpy(),
+            bias=bias.detach().cpu().numpy() if bias is not None else trt.Weights(),
+        )
+        layer.stride_nd = stride
+        layer.padding_nd = padding
+        layer.num_groups = groups
+        ctx.method_return._trt = layer.get_output(0)
+
+
+class TorchModel:
+    """Hand-keypoint model run through torch2trt on the Jetson. Use as a context manager.
+
+    The first run converts the PyTorch checkpoint to TensorRT and saves the converted
+    weights next to it (`<name>_trt.pth`). Later runs load that file, so the conversion
+    happens once. Input is (1, 3, img_size, img_size) float32 in [0, 1]; output is
+    (1, J, heat_size, heat_size).
     """
 
-    def __init__(self, engine_path):
-        import pycuda.driver as cuda
-        import tensorrt as trt
+    def __init__(self, weights_path, config_path):
+        import os
 
-        self.cuda = cuda
-        cuda.init()
-        self.ctx = cuda.Device(0).make_context()
-        try:
-            logger = trt.Logger(trt.Logger.WARNING)
-            with open(engine_path, "rb") as f, trt.Runtime(logger) as runtime:
-                self.engine = runtime.deserialize_cuda_engine(f.read())
-            self.context = self.engine.create_execution_context()
-            self.stream = cuda.Stream()
+        import torch
+        from torch2trt import TRTModule, torch2trt
 
-            # TensorRT 10 addresses tensors by name; 8.x (JetPack on the Nano) by binding index.
-            self.by_name = hasattr(self.engine, "num_io_tensors")
-            n = self.engine.num_io_tensors if self.by_name else self.engine.num_bindings
-            self.host, self.dev, self.names = [], [], []
-            self.in_idx = self.out_idx = None
-            for i in range(n):
-                if self.by_name:
-                    name = self.engine.get_tensor_name(i)
-                    shape = tuple(self.engine.get_tensor_shape(name))
-                    dtype = trt.nptype(self.engine.get_tensor_dtype(name))
-                    is_input = self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
-                else:
-                    name = self.engine.get_binding_name(i)
-                    shape = tuple(self.engine.get_binding_shape(i))
-                    dtype = trt.nptype(self.engine.get_binding_dtype(i))
-                    is_input = self.engine.binding_is_input(i)
-                host = cuda.pagelocked_empty(int(np.prod(shape)), dtype)
-                self.host.append(host)
-                self.dev.append(cuda.mem_alloc(host.nbytes))
-                self.names.append(name)
-                if is_input:
-                    self.in_idx = i
-                    self.in_shape = shape
-                else:
-                    self.out_idx = i
-                    self.out_shape = shape
-        except Exception:
-            self.ctx.pop()
-            raise
+        from jetsonnano_alpha.train import DEVICE, KeypointCNN
 
-    def close(self):
-        for d in self.dev:
-            d.free()
-        self.host, self.dev = [], []
-        self.context = self.engine = self.stream = None
-        self.ctx.pop()
-        self.ctx.detach()
+        cfg = load_config(config_path)
+        self.torch, self.device = torch, DEVICE
+        heat_size = int(cfg["heat_size"])
+        size = int(cfg["img_size"])
+        self.in_shape = (1, 3, size, size)
+
+        trt_path = os.path.splitext(weights_path)[0] + "_trt.pth"
+        if os.path.exists(trt_path):
+            self.model = TRTModule()
+            self.model.load_state_dict(torch.load(trt_path, map_location="cpu"))
+        else:
+            net = KeypointCNN(heat_size, bool(cfg.get("dilated", False)))
+            net.load_state_dict(torch.load(weights_path, map_location="cpu"))
+            net = net.to(DEVICE).eval()
+            fix_conv_transpose_converter()
+            example = torch.ones(self.in_shape, device=DEVICE)
+            self.model = torch2trt(net, [example], fp16_mode=True)
+            torch.save(self.model.state_dict(), trt_path)
+            del net
+
+        self.out_shape = (1, NUM_HEAT_JOINTS, heat_size, heat_size)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
-        self.close()
+        self.model = None
 
     def __call__(self, x):
-        cuda = self.cuda
-        np.copyto(self.host[self.in_idx], x.ravel())
-        cuda.memcpy_htod_async(self.dev[self.in_idx], self.host[self.in_idx], self.stream)
-        if self.by_name:
-            for name, d in zip(self.names, self.dev):
-                self.context.set_tensor_address(name, int(d))
-            self.context.execute_async_v3(self.stream.handle)
-        else:
-            self.context.execute_async_v2([int(d) for d in self.dev], self.stream.handle)
-        cuda.memcpy_dtoh_async(self.host[self.out_idx], self.dev[self.out_idx], self.stream)
-        self.stream.synchronize()
-        return self.host[self.out_idx].reshape(self.out_shape).astype(np.float32)
+        with self.torch.no_grad():
+            out = self.model(self.torch.from_numpy(x).to(self.device))
+        return out.cpu().numpy().astype(np.float32)
 
 
 def crop_box(bbox, W, H, pad):
@@ -162,8 +177,8 @@ def draw_pose(frame_bgr, pts, visible, skeleton):
             cv2.circle(frame_bgr, (int(x), int(y)), r, (0, 0, 255), -1)
 
 
-def run_camera(engine_path, hand_pose_path, config_path, camera, width, height, min_peak, view):
-    """Read the webcam, run the engine and render frames into `view` until the app reruns."""
+def run_camera(weights_path, hand_pose_path, config_path, camera, width, height, min_peak, view):
+    """Read the webcam, run the model and render frames into `view` until the app reruns."""
     with open(hand_pose_path) as f:
         hand_pose = json.load(f)
     skeleton = hand_pose["skeleton"]
@@ -179,13 +194,13 @@ def run_camera(engine_path, hand_pose_path, config_path, camera, width, height, 
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
 
-        with TRTModel(engine_path) as model:
+        with TorchModel(weights_path, config_path) as model:
             if tuple(model.in_shape) != (1, 3, img_size, img_size):
-                st.error(f"Engine input {model.in_shape} does not match {config_path} "
+                st.error(f"Model input {model.in_shape} does not match {config_path} "
                          f"(img_size {img_size})")
                 return
             if tuple(model.out_shape) != (1, num_joints, heat_size, heat_size):
-                st.error(f"Engine output {model.out_shape} does not match {config_path} "
+                st.error(f"Model output {model.out_shape} does not match {config_path} "
                          f"(heat_size {heat_size}) and hand_pose.json ({num_joints} joints)")
                 return
 
@@ -233,7 +248,7 @@ def main():
     st.title("Hand keypoints (TensorRT)")
 
     with st.sidebar:
-        engine_path = st.text_input("Engine file", "models/hand_keypoints_cnn.engine")
+        weights_path = st.text_input("Model weights", "models/hand_keypoints_cnn.pt")
         hand_pose_path = st.text_input("hand_pose.json", "preprocess/hand_pose.json")
         config_path = st.text_input("Training config", "models/hand_keypoints_cnn.json")
         camera = st.number_input("Camera index", min_value=0, value=0, step=1)
@@ -244,7 +259,7 @@ def main():
     run = st.checkbox("Run camera")
     view = st.empty()
     if run:
-        run_camera(engine_path, hand_pose_path, config_path, int(camera), int(width), int(height),
+        run_camera(weights_path, hand_pose_path, config_path, int(camera), int(width), int(height),
                    float(min_peak), view)
     else:
         st.caption("Camera is off.")

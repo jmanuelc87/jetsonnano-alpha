@@ -18,8 +18,9 @@ import torchvision.transforms.functional as TF
 from huggingface_hub import snapshot_download
 from PIL import ImageDraw
 
+from jetsonnano_alpha.datasets import HFHandDataset
 from jetsonnano_alpha.train import (DEVICE, HAND_POSE_PATH, PARAMS_SAVE_PATH, SAVE_PATH,
-                                    HandKeypointDataset, KeypointCNN, decode)
+                                    KeypointCNN, decode)
 
 SCALE = 3  # upscale factor for the saved image
 
@@ -49,8 +50,8 @@ def main():
 
     root = snapshot_download(repo_id="pictograph/hand-keypoints", repo_type="dataset",
                              allow_patterns=["valid/*"])
-    ds = HandKeypointDataset(os.path.join(root, "valid"),
-                             **{k: params[k] for k in ("img_size", "heat_size", "heat_sigma", "pad")})
+    ds = HFHandDataset(os.path.join(root, "valid"),
+                       **{k: params[k] for k in ("img_size", "heat_size", "heat_sigma", "pad")})
     idx = random.Random(args.seed).randrange(len(ds))
     x_t, _, xy, mask, _, _ = ds[idx]
 

@@ -20,14 +20,15 @@ import argparse
 import json
 import os
 import random
+import time
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torchvision.transforms.functional as TF
-from huggingface_hub import snapshot_download
-from PIL import Image
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Subset
+
+from jetsonnano_alpha.datasets import (FREIHAND_URL, FreiHandDataset, HFHandDataset,
+                                       concatenate_datasets, download_freihand)
 
 # Keypoint definition shared with infer_trt.py. Joint order matches the dataset
 # (index 0 = wrist, which is the "palm" here). Skeleton indices are 1-based.
@@ -40,7 +41,7 @@ HAND_POSE = {
                   "middle_finger_1", "middle_finger_2", "middle_finger_3", "middle_finger_4",
                   "ring_finger_1", "ring_finger_2", "ring_finger_3", "ring_finger_4",
                   "baby_finger_1", "baby_finger_2", "baby_finger_3", "baby_finger_4"],
-    "skeleton": [[1, 5], [1, 9], [1, 13], [1, 17], [1, 21], [2, 3], [3, 4], [4, 5],
+    "skeleton": [[1, 2], [1, 6], [1, 10], [1, 14], [1, 18], [2, 3], [3, 4], [4, 5],
                  [6, 7], [7, 8], [8, 9], [10, 11], [11, 12], [12, 13],
                  [14, 15], [15, 16], [16, 17], [18, 19], [19, 20], [20, 21]],
 }
@@ -71,21 +72,6 @@ DEFAULT_PARAMS = {
 }
 
 
-def gaussian_heatmaps(xy, mask, size, sigma):
-    """xy: (J, 2) normalised [0, 1] coords. mask: (J,). Returns (J, size, size).
-
-    Cell i covers normalised range [i/size, (i+1)/size), so a point at u sits at
-    cell coordinate u*size - 0.5. decode() reads the peak back with the same convention.
-    """
-    grid = torch.arange(size, dtype=torch.float32)
-    cx = (xy[:, 0] * size - 0.5).view(-1, 1, 1)
-    cy = (xy[:, 1] * size - 0.5).view(-1, 1, 1)
-    gx = grid.view(1, 1, -1)
-    gy = grid.view(1, -1, 1)
-    g = torch.exp(-((gx - cx) ** 2 + (gy - cy) ** 2) / (2 * sigma ** 2))
-    return g * mask.view(-1, 1, 1)
-
-
 def decode(heat):
     """heat: (B, J, H, W). Returns (B, J, 2) normalised [0, 1] coords (argmax per map)."""
     B, J, H, W = heat.shape
@@ -93,50 +79,6 @@ def decode(heat):
     y = (idx // W).float()
     x = (idx % W).float()
     return torch.stack([(x + 0.5) / W, (y + 0.5) / H], dim=-1)
-
-
-class HandKeypointDataset(Dataset):
-    """Reads an imagefolder split: <split>/metadata.jsonl plus the images beside it."""
-
-    def __init__(self, split_dir, img_size, heat_size, heat_sigma, pad):
-        self.split_dir = split_dir
-        self.img_size, self.heat_size, self.heat_sigma, self.pad = img_size, heat_size, heat_sigma, pad
-        with open(os.path.join(split_dir, "metadata.jsonl")) as f:
-            # Skip records without a hand instance so every sample has a target.
-            self.records = [r for r in map(json.loads, f) if r["keypoints"] and r["objects"]["bbox"]]
-
-    def __len__(self):
-        return len(self.records)
-
-    def __getitem__(self, idx):
-        ex = self.records[idx]
-        img = Image.open(os.path.join(self.split_dir, ex["file_name"])).convert("RGB")
-        W, H = img.size
-
-        # First hand instance: its box and its 21 keypoints.
-        x, y, w, h = ex["objects"]["bbox"][0]
-        pad_w, pad_h = w * self.pad, h * self.pad
-        left, top = max(0.0, x - pad_w), max(0.0, y - pad_h)
-        right, bottom = min(W, x + w + pad_w), min(H, y + h + pad_h)
-        crop_w, crop_h = right - left, bottom - top
-
-        img = img.crop((left, top, right, bottom)).resize((self.img_size, self.img_size))
-        x_t = TF.to_tensor(img)  # (3, H, W) in [0, 1]
-
-        flat = ex["keypoints"][0]["keypoints"]  # [x, y, v, ...] x 21
-        pts = torch.tensor(flat, dtype=torch.float32).view(NUM_JOINTS, 3)
-        xy = pts[:, :2].clone()
-        xy[:, 0] = (xy[:, 0] - left) / crop_w
-        xy[:, 1] = (xy[:, 1] - top) / crop_h
-        # Ignore unlabelled joints, and joints that fall outside the crop.
-        inside = ((xy >= 0) & (xy <= 1)).all(dim=1).float()
-        mask = (pts[:, 2] > 0).float() * inside
-        heat = gaussian_heatmaps(xy, mask, self.heat_size, self.heat_sigma)
-
-        # For val_kp_err: crop size in image pixels, and the hand box size as the error unit.
-        crop_wh = torch.tensor([crop_w, crop_h], dtype=torch.float32)
-        ref = torch.tensor(max(w, h, 1.0), dtype=torch.float32)
-        return x_t, heat, xy, mask, crop_wh, ref
 
 
 class KeypointCNN(nn.Module):
@@ -220,7 +162,10 @@ def run_epoch(model, loader, optimizer=None):
     with torch.set_grad_enabled(training):
         for imgs, heats, xy, masks, crop_wh, ref in loader:
             imgs, heats, masks = imgs.to(DEVICE), heats.to(DEVICE), masks.to(DEVICE)
-            preds = model(imgs)
+            # bfloat16 autocast: convolutions run in bf16, weights and the loss stay in float32.
+            with torch.autocast(device_type=DEVICE.type, dtype=AMP_DTYPE, enabled=AMP_ENABLED):
+                preds = model(imgs)
+            preds = preds.float()
             loss = masked_heatmap_mse(preds, heats, masks)
             if training:
                 optimizer.zero_grad()
@@ -242,11 +187,32 @@ def run_epoch(model, loader, optimizer=None):
 
 SEED = 42  # fixes the image subsets, batch order and initial weights
 
+# Mixed precision: bfloat16 has float32's exponent range, so no loss scaling is needed.
+AMP_DTYPE = torch.bfloat16
+AMP_ENABLED = DEVICE.type in ("cuda", "cpu")  # MPS bf16 support depends on the PyTorch version
 
-def make_loaders(root, params, train_n=None, val_n=None, seed=SEED):
+
+def make_datasets(sources, roots, kw):
+    """(train, val) datasets, joined when several sources are given. `roots` maps source to folder.
+
+    hf:       pictograph/hand-keypoints, train / valid
+    freihand: FreiHAND v2, training (all four renderings) / evaluation
+    """
+    train, val = [], []
+    for source in sources:
+        if source == "freihand":
+            train.append(FreiHandDataset(roots[source], split="training",
+                                         versions=FreiHandDataset.VERSIONS, **kw))
+            val.append(FreiHandDataset(roots[source], split="evaluation", **kw))
+        else:
+            train.append(HFHandDataset(os.path.join(roots[source], "train"), **kw))
+            val.append(HFHandDataset(os.path.join(roots[source], "valid"), **kw))
+    return concatenate_datasets(train), concatenate_datasets(val)
+
+
+def make_loaders(roots, params, train_n=None, val_n=None, seed=SEED, sources=("hf",)):
     kw = {k: params[k] for k in ("img_size", "heat_size", "heat_sigma", "pad")}
-    train_ds = HandKeypointDataset(os.path.join(root, "train"), **kw)
-    val_ds = HandKeypointDataset(os.path.join(root, "valid"), **kw)
+    train_ds, val_ds = make_datasets(sources, roots, kw)
 
     def subset(ds, n):
         if not n or n >= len(ds):
@@ -262,7 +228,8 @@ def make_loaders(root, params, train_n=None, val_n=None, seed=SEED):
     return train_loader, val_loader
 
 
-def fit(params, root, epochs, train_n=None, val_n=None, trial=None, save_path=None, patience=None):
+def fit(params, roots, epochs, train_n=None, val_n=None, trial=None, save_path=None, patience=None,
+        sources=("hf",)):
     """Train with `params`; returns the best val_kp_err.
 
     Prunes the Optuna `trial` if given. Stops early after `patience` epochs without improvement
@@ -271,7 +238,7 @@ def fit(params, root, epochs, train_n=None, val_n=None, trial=None, save_path=No
     print(f"params: {params}")
     random.seed(SEED)
     torch.manual_seed(SEED)  # initial weights
-    train_loader, val_loader = make_loaders(root, params, train_n, val_n)
+    train_loader, val_loader = make_loaders(roots, params, train_n, val_n, sources=sources)
 
     model = KeypointCNN(params["heat_size"], params.get("dilated", False)).to(DEVICE)
     optimizer = torch.optim.Adam(model.parameters(), lr=params["lr"])
@@ -280,11 +247,13 @@ def fit(params, root, epochs, train_n=None, val_n=None, trial=None, save_path=No
     best_err = float("inf")
     epochs_without_improvement = 0
     for epoch in range(1, epochs + 1):
+        start = time.perf_counter()
         train_loss, _ = run_epoch(model, train_loader, optimizer)
         val_loss, val_err = run_epoch(model, val_loader)
         scheduler.step()
+        epoch_secs = time.perf_counter() - start
         print(f"epoch {epoch:02d}  train_mse {train_loss:.5f}  val_mse {val_loss:.5f}  "
-              f"val_kp_err {val_err:.4f}", flush=True)
+              f"val_kp_err {val_err:.4f}  time {epoch_secs:.1f}s", flush=True)
         if val_err < best_err:
             best_err = val_err
             epochs_without_improvement = 0
@@ -307,7 +276,7 @@ def fit(params, root, epochs, train_n=None, val_n=None, trial=None, save_path=No
     return best_err
 
 
-def tune(root, args):
+def tune(roots, args):
     """Search img_size, heat_size, heat_sigma, lr and pad to minimise val_kp_err."""
     import optuna
 
@@ -320,7 +289,8 @@ def tune(root, args):
             "pad": trial.suggest_float("pad", 0.0, 0.3),
             "dilated": trial.suggest_categorical("dilated", [False, True]),
         }
-        return fit(params, root, args.tune_epochs, args.train_subset, args.val_subset, trial=trial)
+        return fit(params, roots, args.tune_epochs, args.train_subset, args.val_subset, trial=trial,
+                   sources=args.dataset)
 
     study = optuna.create_study(
         study_name="hand_keypoints", storage=STUDY_DB, load_if_exists=True,
@@ -346,6 +316,12 @@ def main():
     p.add_argument("--train-subset", type=int, default=4000, help="training images per trial")
     p.add_argument("--val-subset", type=int, default=1000, help="validation images per trial")
     p.add_argument("--params", help="JSON file with hyperparameters, e.g. the --tune output")
+    p.add_argument("--dataset", nargs="+", choices=("hf", "freihand"), default=["hf"],
+                   help="hf: pictograph/hand-keypoints; freihand: FreiHAND v2 (training / evaluation). "
+                        "Give both to join them: --dataset hf freihand")
+    p.add_argument("--freihand-root", default=os.path.join("data", "freihand"),
+                   help="where FreiHAND is unpacked, or downloaded to if missing")
+    p.add_argument("--freihand-url", default=FREIHAND_URL, help="FreiHAND zip to download")
     args = p.parse_args()
 
     print(f"Device: {DEVICE}")
@@ -353,21 +329,27 @@ def main():
     os.makedirs(os.path.dirname(SAVE_PATH), exist_ok=True)
     with open(HAND_POSE_PATH, "w") as f:
         json.dump(HAND_POSE, f, indent=2)  # read by infer_trt.py
-    root = snapshot_download(
-        repo_id="pictograph/hand-keypoints",
-        repo_type="dataset",
-        allow_patterns=["train/*", "valid/*"],
-    )
+    roots = {}
+    if "freihand" in args.dataset:
+        roots["freihand"] = download_freihand(args.freihand_root, args.freihand_url)
+    if "hf" in args.dataset:
+        from huggingface_hub import snapshot_download  # only needed to download the dataset
+
+        roots["hf"] = snapshot_download(
+            repo_id="pictograph/hand-keypoints",
+            repo_type="dataset",
+            allow_patterns=["train/*", "valid/*"],
+        )
 
     if args.tune:
-        tune(root, args)
+        tune(roots, args)
         return
 
     params = dict(DEFAULT_PARAMS)
     if args.params:
         with open(args.params) as f:
             params.update(json.load(f))
-    best = fit(params, root, EPOCHS, save_path=SAVE_PATH, patience=PATIENCE)
+    best = fit(params, roots, EPOCHS, save_path=SAVE_PATH, patience=PATIENCE, sources=args.dataset)
     with open(PARAMS_SAVE_PATH, "w") as f:
         json.dump(params, f, indent=2)  # img_size / heat_size / pad are needed at inference
     print(f"best val_kp_err {best:.4f}; saved to {SAVE_PATH} (hyperparameters in {PARAMS_SAVE_PATH})")

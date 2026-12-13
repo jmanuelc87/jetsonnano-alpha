@@ -226,3 +226,5 @@ __marimo__/
 
 models/
 preprocess/
+# datasets downloaded by train.py (FreiHAND)
+data/
