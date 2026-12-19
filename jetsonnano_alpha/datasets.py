@@ -51,13 +51,19 @@ def hand_augmentation():
     Keypoints keep their visibility column as an extra trailing column; `remove_invisible=False`
     keeps joints pushed out of the crop in the array so they can be masked out afterwards.
     """
+    # Newer Albumentations releases renamed KeypointParams' `format` to `coord_format`.
+    try:
+        keypoint_params = A.KeypointParams(coord_format="xy", remove_invisible=False)  # type: ignore
+    except TypeError:
+        keypoint_params = A.KeypointParams(format="xy", remove_invisible=False)
+
     return A.Compose(
         [
             A.Perspective(scale=(0.02, 0.08), p=0.5),
             A.Affine(scale=(0.9, 1.1), translate_percent=(-0.05, 0.05),
                      rotate=(-30, 30), shear=(-10, 10), p=0.5),
         ],
-        keypoint_params=A.KeypointParams(format="xy", remove_invisible=False),
+        keypoint_params=keypoint_params,
     )
 
 
