@@ -6,3 +6,4 @@ onnx>=1.16
 opencv-python>=4.10
 streamlit>=1.50
 optuna>=3.6
+albumentationsx>=2.0

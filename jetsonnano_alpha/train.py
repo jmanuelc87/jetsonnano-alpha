@@ -202,11 +202,11 @@ def make_datasets(sources, roots, kw):
     for source in sources:
         if source == "freihand":
             train.append(FreiHandDataset(roots[source], split="training",
-                                         versions=FreiHandDataset.VERSIONS, **kw))
-            val.append(FreiHandDataset(roots[source], split="evaluation", **kw))
+                                         versions=FreiHandDataset.VERSIONS, augment=True, **kw))
+            val.append(FreiHandDataset(roots[source], split="evaluation", augment=False, **kw))
         else:
-            train.append(HFHandDataset(os.path.join(roots[source], "train"), **kw))
-            val.append(HFHandDataset(os.path.join(roots[source], "valid"), **kw))
+            train.append(HFHandDataset(os.path.join(roots[source], "train"), augment=True, **kw))
+            val.append(HFHandDataset(os.path.join(roots[source], "valid"), augment=False, **kw))
     return concatenate_datasets(train), concatenate_datasets(val)
 
 

@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
+import albumentations as A
 import numpy as np
 import torch
 import torchvision.transforms.functional as TF
@@ -44,15 +45,34 @@ def gaussian_heatmaps(xy, mask, size, sigma):
     return g * mask.view(-1, 1, 1)
 
 
+def hand_augmentation():
+    """Random geometric augmentation for training, using the `xy` keypoint format.
+
+    Keypoints keep their visibility column as an extra trailing column; `remove_invisible=False`
+    keeps joints pushed out of the crop in the array so they can be masked out afterwards.
+    """
+    return A.Compose(
+        [
+            A.Perspective(scale=(0.02, 0.08), p=0.5),
+            A.Affine(scale=(0.9, 1.1), translate_percent=(-0.05, 0.05),
+                     rotate=(-30, 30), shear=(-10, 10), p=0.5),
+        ],
+        keypoint_params=A.KeypointParams(format="xy", remove_invisible=False),
+    )
+
+
 class HandKeypointDataset(Dataset):
     """Base class: crop to the hand box, resize, and build the heatmap targets.
 
     Subclasses set up their records and implement load(idx), returning
     (PIL RGB image, (x, y, w, h) hand box in pixels, (J, 3) float tensor of [x, y, v] in pixels).
+
+    augment: apply random Perspective and Affine transforms to the resized crop (training only).
     """
 
-    def __init__(self, img_size, heat_size, heat_sigma, pad):
+    def __init__(self, img_size, heat_size, heat_sigma, pad, augment=False):
         self.img_size, self.heat_size, self.heat_sigma, self.pad = img_size, heat_size, heat_sigma, pad
+        self.transform = hand_augmentation() if augment else None
 
     def load(self, idx):
         raise NotImplementedError
@@ -67,14 +87,30 @@ class HandKeypointDataset(Dataset):
         crop_w, crop_h = right - left, bottom - top
 
         img = img.crop((left, top, right, bottom)).resize((self.img_size, self.img_size))
-        x_t = TF.to_tensor(img)  # (3, H, W) in [0, 1]
 
         xy = pts[:, :2].clone()
         xy[:, 0] = (xy[:, 0] - left) / crop_w
         xy[:, 1] = (xy[:, 1] - top) / crop_h
+
+        if self.transform is not None:
+            # Albumentations works on HWC numpy images with keypoints in crop pixels.
+            keypoints = np.column_stack([
+                xy.numpy() * self.img_size,
+                pts[:, 2].numpy(),
+            ]).astype(np.float32)
+            out = self.transform(image=np.asarray(img), keypoints=keypoints)
+            img = Image.fromarray(out["image"])
+            keypoints = np.asarray(out["keypoints"], dtype=np.float32)
+            xy = torch.from_numpy(keypoints[:, :2] / self.img_size)
+            visible = torch.from_numpy(keypoints[:, 2])
+        else:
+            visible = pts[:, 2]
+
+        x_t = TF.to_tensor(img)  # (3, H, W) in [0, 1]
+
         # Ignore unlabelled joints, and joints that fall outside the crop.
         inside = ((xy >= 0) & (xy <= 1)).all(dim=1).float()
-        mask = (pts[:, 2] > 0).float() * inside
+        mask = (visible > 0).float() * inside
         heat = gaussian_heatmaps(xy, mask, self.heat_size, self.heat_sigma)
 
         # For val_kp_err: crop size in image pixels, and the hand box size as the error unit.
@@ -86,8 +122,8 @@ class HandKeypointDataset(Dataset):
 class HFHandDataset(HandKeypointDataset):
     """Reads an imagefolder split: <split>/metadata.jsonl plus the images beside it."""
 
-    def __init__(self, split_dir, img_size, heat_size, heat_sigma, pad):
-        super().__init__(img_size, heat_size, heat_sigma, pad)
+    def __init__(self, split_dir, img_size, heat_size, heat_sigma, pad, augment=False):
+        super().__init__(img_size, heat_size, heat_sigma, pad, augment=augment)
         self.split_dir = split_dir
         with open(os.path.join(split_dir, "metadata.jsonl")) as f:
             # Skip records without a hand instance so every sample has a target.
@@ -118,8 +154,9 @@ class FreiHandDataset(HandKeypointDataset):
 
     VERSIONS = ("gs", "hom", "sample", "auto")
 
-    def __init__(self, root, img_size, heat_size, heat_sigma, pad, split="training", versions=("gs",)):
-        super().__init__(img_size, heat_size, heat_sigma, pad)
+    def __init__(self, root, img_size, heat_size, heat_sigma, pad, split="training", versions=("gs",),
+                 augment=False):
+        super().__init__(img_size, heat_size, heat_sigma, pad, augment=augment)
         if split == "evaluation":
             versions = ("gs",)
         bad = [v for v in versions if v not in self.VERSIONS]
